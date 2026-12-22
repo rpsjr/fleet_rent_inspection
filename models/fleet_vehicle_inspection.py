@@ -1,11 +1,12 @@
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
 
 import base64
+from datetime import date, timedelta
 import hashlib
 import logging
 import re
 
-from odoo import _, api, fields, models
+from odoo import SUPERUSER_ID, _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
 _logger = logging.getLogger(__name__)
@@ -18,11 +19,6 @@ class FleetVehicleInspection(models.Model):
         "confirmed": [("readonly", True)],
         "cancel": [("readonly", True)],
     }
-
-    inspection_template_id = fields.Many2one(
-        "fleet.vehicle.inspection.template",
-        states=READONLY_STATES,
-    )
 
     rent_id = fields.Many2one(
         "fleet.rent",
@@ -217,8 +213,172 @@ class FleetVehicleInspection(models.Model):
         )
         return True
 
+    def _extract_chave_from_text(self, text):
+        """Extrai chaveIndicacao (ex: 0DJGSC) de uma string de mensagem/protocolo."""
+        if not text:
+            return None
+        raw = str(text).strip()
+        m = re.search(
+            r"chaveIndicacao['\"\s:=]+([A-Za-z0-9_-]{4,40})",
+            raw,
+            re.IGNORECASE,
+        )
+        if m:
+            return m.group(1).strip()
+        if re.match(r"^[A-Z0-9]{5,20}$", raw):
+            return raw
+        return None
+
+    def _exclude_existing_driver_in_senatran(
+        self, client, placa, cnpj_possuidor
+    ):
+        """Exclui o condutor atualmente indicado no SENATRAN quando a tentativa de nova
+        indicação retornar erro de indicação ativa preexistente (otimizando custos de API).
+        """
+        self.ensure_one()
+        local_keys = []
+
+        # 1. Busca primeiro chaves já gravadas localmente no Odoo (Custo Zero na API SERPRO)
+        if self.vehicle_id:
+            prev_rents = (
+                self.env["fleet.rent"]
+                .sudo()
+                .search(
+                    [
+                        ("vehicle_id", "=", self.vehicle_id.id),
+                        ("driver_reg_protocol", "!=", False),
+                    ],
+                    order="id desc",
+                    limit=5,
+                )
+            )
+            for r in prev_rents:
+                k = self._extract_chave_from_text(r.driver_reg_protocol)
+                if k and k not in local_keys:
+                    local_keys.append(k)
+
+            prev_insps = (
+                self.env["fleet.vehicle.inspection"]
+                .sudo()
+                .search(
+                    [
+                        ("vehicle_id", "=", self.vehicle_id.id),
+                        ("senatran_status_message", "!=", False),
+                    ],
+                    order="id desc",
+                    limit=5,
+                )
+            )
+            for insp in prev_insps:
+                k = self._extract_chave_from_text(insp.senatran_status_message)
+                if k and k not in local_keys:
+                    local_keys.append(k)
+
+        for key in local_keys:
+            try:
+                client.excluir_indicacao_principal_condutor(
+                    {"placa": placa, "chaveIndicacao": key}
+                )
+                _logger.info(
+                    "Condutor anterior excluído no SENATRAN usando chave local %s (placa %s).",
+                    key,
+                    placa,
+                )
+                return {"excluded": True, "key": key, "source": "local"}
+            except Exception as ex_local_err:
+                _logger.debug(
+                    "Tentativa de exclusão com chave local %s da placa %s falhou: %s",
+                    key,
+                    placa,
+                    ex_local_err,
+                )
+
+        # 2. Tenta exclusão direta apenas pela placa (1 chamada)
+        try:
+            client.excluir_indicacao_principal_condutor({"placa": placa})
+            _logger.info(
+                "Condutor anterior excluído no SENATRAN apenas pela placa %s.",
+                placa,
+            )
+            return {"excluded": True, "key": None, "source": "placa"}
+        except Exception as ex_plate_err:
+            _logger.debug(
+                "Exclusão direta por placa %s exigiu chaveIndicacao: %s",
+                placa,
+                ex_plate_err,
+            )
+
+        # 3. Somente se necessário, consulta histórico no SENATRAN (1 janela por vez, parando ao excluir)
+        today = date.today()
+        windows = [
+            (today - timedelta(days=59), today),
+            (today - timedelta(days=119), today - timedelta(days=60)),
+        ]
+        for d_start, d_end in windows:
+            try:
+                hist = client.get_historico_indicacao_principal_condutor(
+                    placa=placa,
+                    identificacao_possuidor=cnpj_possuidor,
+                    data_inicio=d_start.strftime("%Y-%m-%d"),
+                    data_fim=d_end.strftime("%Y-%m-%d"),
+                    omitir_excluidas=True,
+                )
+                items = (
+                    hist
+                    if isinstance(hist, list)
+                    else (
+                        hist.get("indicacoes")
+                        or hist.get("content")
+                        or hist.get("itens")
+                        or hist.get("dados")
+                        or ([hist] if hist.get("chaveIndicacao") else [])
+                    )
+                    if isinstance(hist, dict)
+                    else []
+                )
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    key = (
+                        item.get("chaveIndicacao")
+                        or item.get("codigoAutorizacao")
+                        or item.get("chave")
+                    )
+                    if key and str(key).strip() not in local_keys:
+                        key_str = str(key).strip()
+                        try:
+                            client.excluir_indicacao_principal_condutor(
+                                {"placa": placa, "chaveIndicacao": key_str}
+                            )
+                            _logger.info(
+                                "Condutor anterior excluído no SENATRAN via histórico (chaveIndicacao: %s, placa: %s).",
+                                key_str,
+                                placa,
+                            )
+                            return {
+                                "excluded": True,
+                                "key": key_str,
+                                "source": "historico",
+                            }
+                        except Exception:
+                            pass
+            except Exception as hist_err:
+                _logger.debug(
+                    "Aviso ao consultar histórico da placa %s (%s..%s): %s",
+                    placa,
+                    d_start,
+                    d_end,
+                    hist_err,
+                )
+
+        return {"excluded": False, "key": None, "source": None}
+
     def _register_driver_in_senatran(self, driver_partner):
-        """Realiza a indicação do locatário como Principal Condutor do veículo no SENATRAN (e-Frotas)."""
+        """Realiza a indicação do locatário como Principal Condutor do veículo no SENATRAN (e-Frotas).
+        Para minimizar custos de bilhetagem na API SERPRO, tenta indicar diretamente primeiro e,
+        somente se a indicação falhar devido à existência pretérita de condutor ativo, exclui o
+        condutor anterior e reenvia a indicação.
+        """
         self.ensure_one()
         vehicle = self.vehicle_id.sudo()
         if not vehicle or not driver_partner:
@@ -265,6 +425,7 @@ class FleetVehicleInspection(models.Model):
             )
             # Prioriza o CNPJ da empresa em res.company (ex: 40772248000195)
             cnpj_possuidor = company_cnpj or config_cnpj
+
             payload = {
                 "placaVeiculo": placa,
                 "cpfPrincipalCondutor": cpf_condutor,
@@ -285,6 +446,22 @@ class FleetVehicleInspection(models.Model):
                         "Cadastrando automaticamente webhook e eventos no Autorizador e-Frotas antes de reenviar indicação de condutor..."
                     )
                     config.sudo().ensure_webhook_and_events_registered()
+                    res = client.inserir_indicacao_principal_condutor(payload)
+                elif (
+                    "indicação ativa" in err_txt
+                    or "indicacao ativa" in err_txt
+                    or "já existe indicação" in err_txt
+                    or "ja existe indicacao" in err_txt
+                ):
+                    _logger.info(
+                        "SENATRAN informou condutor ativo preexistente na placa %s; excluindo condutor anterior antes de reenviar...",
+                        placa,
+                    )
+                    self._exclude_existing_driver_in_senatran(
+                        client=client,
+                        placa=placa,
+                        cnpj_possuidor=cnpj_possuidor,
+                    )
                     res = client.inserir_indicacao_principal_condutor(payload)
                 else:
                     raise
@@ -489,16 +666,38 @@ class FleetVehicleInspection(models.Model):
                         (
                             "state",
                             "in",
-                            ["contract_signed", "waiting_inspection", "inspected"],
+                            [
+                                "contract_signed",
+                                "waiting_inspection",
+                                "inspected",
+                                "waiting_senatran",
+                                "driver_registered",
+                                "waiting_deposit",
+                            ],
                         ),
                     ],
                     order="id desc",
                     limit=1,
                 )
             )
+            if not rent:
+                rent = (
+                    self.env["fleet.rent"]
+                    .sudo()
+                    .search(
+                        [
+                            ("vehicle_id", "=", self.vehicle_id.id),
+                            ("tenant_id", "=", driver_partner.id),
+                            ("state", "not in", ["close", "cancel", "cancelled"]),
+                        ],
+                        order="id desc",
+                        limit=1,
+                    )
+                )
             if rent:
                 self.sudo().write({"rent_id": rent.id})
 
+        deposit_inv = False
         if rent:
             rent_Attachment = (
                 self.env["ir.attachment"]
@@ -516,10 +715,52 @@ class FleetVehicleInspection(models.Model):
             )
             if rent.state in ("contract_signed", "waiting_inspection"):
                 rent.action_confirm_inspected()
+            elif hasattr(rent, "_schedule_activity_for_internal_followers"):
+                tenant_label = (
+                    rent.tenant_id.name
+                    if rent.tenant_id
+                    else (rent.name or "")
+                )
+                rent._schedule_activity_for_internal_followers(
+                    summary=_("Vistoria concluída pelo locatário (%s)")
+                    % tenant_label,
+                    note=_(
+                        "<p>O locatário <b>%s</b> concluiu e enviou a vistoria assinada <b>%s</b> na locação <b>%s</b>.</p>"
+                    )
+                    % (tenant_label, self.name or "", rent.name or ""),
+                )
+
             if rent.state == "inspected":
                 rent.action_indicate_driver_senatran()
             if senatran_res.get("protocol"):
                 rent.write({"driver_reg_protocol": senatran_res["protocol"]})
+
+            # 6. Gera, lança e envia por e-mail a fatura caução (account.move)
+            try:
+                if hasattr(rent, "action_generate_and_send_deposit_invoice"):
+                    deposit_inv = rent.action_generate_and_send_deposit_invoice(
+                        update_state=(rent.state == "driver_registered")
+                    )
+                elif (rent.deposit_amt or 0.0) >= 1:
+                    rent.action_deposite_receive()
+                    deposit_inv = rent.invoice_id
+                    if deposit_inv and hasattr(
+                        rent, "_post_and_send_deposit_invoice"
+                    ):
+                        rent._post_and_send_deposit_invoice(deposit_inv)
+            except Exception as dep_err:
+                _logger.warning(
+                    "Aviso ao gerar/lançar/enviar fatura caução da locação %s: %s",
+                    rent.name or rent.id,
+                    dep_err,
+                )
+
+            deposit_status_txt = (
+                _("%s (Lançada e enviada por e-mail)")
+                % (deposit_inv.name or deposit_inv.id)
+                if deposit_inv
+                else _("Não aplicável / Já existente")
+            )
 
             rent_msg = _(
                 "<b>Vistoria de Abertura Confirmada (%s)</b><br/>"
@@ -528,6 +769,7 @@ class FleetVehicleInspection(models.Model):
                 "<li><b>Assinante:</b> %s (%s)</li>"
                 "<li><b>Condutor registrado no ERP:</b> %s</li>"
                 "<li><b>Indicação SENATRAN (e-Frotas):</b> %s (%s)</li>"
+                "<li><b>Fatura Caução:</b> %s</li>"
                 "</ul>"
             ) % (
                 self.name,
@@ -537,6 +779,7 @@ class FleetVehicleInspection(models.Model):
                 _("Sim") if erp_driver_ok else _("Não"),
                 _("Enviada") if senatran_res.get("success") else _("Pendente / Aviso"),
                 senatran_res.get("message") or "-",
+                deposit_status_txt,
             )
             rent.message_post(
                 body=rent_msg,
@@ -571,13 +814,59 @@ class FleetVehicleInspection(models.Model):
             "rent_state": rent.state if rent else False,
             "erp_driver_registered": erp_driver_ok,
             "senatran": senatran_res,
+            "deposit_invoice_id": deposit_inv.id if deposit_inv else False,
+            "deposit_invoice_name": deposit_inv.name if deposit_inv else False,
         }
 
-    def button_cancel(self):
-        if any(rec.state == "confirmed" for rec in self):
-            raise UserError(
-                _("Vistoria confirmada não pode ser cancelada ou modificada.")
+    def _is_confirmed_modification_blocked(self):
+        """Retorna True quando modificações em vistorias confirmadas devem ser bloqueadas.
+
+        Bloqueia apenas acessos originados do app externo de vistoria (ou usuários
+        sem perfil de administrador de frota), mantendo livre a edição/cancelamento/
+        exclusão pelo administrador do módulo fleet (fleet.fleet_group_manager)
+        na UI interna do Odoo.
+        """
+        if self.env.su or self.env.context.get(
+            "allow_confirmed_inspection_system_write"
+        ):
+            return False
+
+        if self.env.context.get("from_external_inspection_app"):
+            return True
+
+        ext_user_param = (
+            self.env["ir.config_parameter"]
+            .sudo()
+            .get_param(
+                "vehicle_inspection_app.odoo_user",
+                "inspectionapp@babur.com.br",
             )
+            or ""
+        )
+        ext_logins = {
+            login.strip().lower()
+            for login in ext_user_param.split(",")
+            if login.strip()
+        }
+        current_login = (self.env.user.login or "").strip().lower()
+        if current_login and current_login in ext_logins:
+            return True
+
+        if (
+            self.env.uid != SUPERUSER_ID
+            and not self.env.user.has_group("fleet.fleet_group_manager")
+            and not self.env.user.has_group("base.group_system")
+        ):
+            return True
+
+        return False
+
+    def button_cancel(self):
+        if self._is_confirmed_modification_blocked():
+            if any(rec.state == "confirmed" for rec in self):
+                raise UserError(
+                    _("Vistoria confirmada não pode ser cancelada ou modificada.")
+                )
         return super(FleetVehicleInspection, self).button_cancel()
 
     def write(self, vals):
@@ -587,7 +876,7 @@ class FleetVehicleInspection(models.Model):
             "rent_id",
             "message_main_attachment_id",
         }
-        if not self.env.context.get("allow_confirmed_inspection_system_write"):
+        if self._is_confirmed_modification_blocked():
             if any(rec.state == "confirmed" for rec in self):
                 disallowed = set(vals.keys()) - allowed_system_fields
                 if disallowed:
@@ -597,66 +886,72 @@ class FleetVehicleInspection(models.Model):
         return super(FleetVehicleInspection, self).write(vals)
 
     def unlink(self):
-        if any(rec.state == "confirmed" for rec in self):
-            raise UserError(
-                _("Vistoria confirmada não pode ser excluída.")
-            )
+        if self._is_confirmed_modification_blocked():
+            if any(rec.state == "confirmed" for rec in self):
+                raise UserError(
+                    _("Vistoria confirmada não pode ser excluída.")
+                )
         return super(FleetVehicleInspection, self).unlink()
 
 
 class FleetVehicleInspectionLine(models.Model):
     _inherit = "fleet.vehicle.inspection.line"
 
-    result_description = fields.Char(
-        states={
-            "confirmed": [("readonly", True)],
-            "cancel": [("readonly", True)],
-        }
-    )
+    def _is_confirmed_modification_blocked(self):
+        return self.env[
+            "fleet.vehicle.inspection"
+        ]._is_confirmed_modification_blocked()
 
     def action_item_success(self):
-        if any(line.inspection_id.state == "confirmed" for line in self):
-            raise UserError(
-                _("Vistoria confirmada não pode ser modificada.")
-            )
+        if self._is_confirmed_modification_blocked():
+            if any(line.inspection_id.state == "confirmed" for line in self):
+                raise UserError(
+                    _("Vistoria confirmada não pode ser modificada.")
+                )
         return super(FleetVehicleInspectionLine, self).action_item_success()
 
     def action_item_failure(self):
-        if any(line.inspection_id.state == "confirmed" for line in self):
-            raise UserError(
-                _("Vistoria confirmada não pode ser modificada.")
-            )
+        if self._is_confirmed_modification_blocked():
+            if any(line.inspection_id.state == "confirmed" for line in self):
+                raise UserError(
+                    _("Vistoria confirmada não pode ser modificada.")
+                )
         return super(FleetVehicleInspectionLine, self).action_item_failure()
 
     @api.model_create_multi
     def create(self, vals_list):
-        insp_ids = [
-            v.get("inspection_id") for v in vals_list if v.get("inspection_id")
-        ]
-        if insp_ids:
-            confirmed = (
-                self.env["fleet.vehicle.inspection"]
-                .sudo()
-                .search_count(
-                    [("id", "in", insp_ids), ("state", "=", "confirmed")]
+        if self._is_confirmed_modification_blocked():
+            insp_ids = [
+                v.get("inspection_id")
+                for v in vals_list
+                if v.get("inspection_id")
+            ]
+            if insp_ids:
+                confirmed = (
+                    self.env["fleet.vehicle.inspection"]
+                    .sudo()
+                    .search_count(
+                        [("id", "in", insp_ids), ("state", "=", "confirmed")]
+                    )
                 )
-            )
-            if confirmed:
-                raise UserError(
-                    _("Vistoria confirmada não pode ser modificada.")
-                )
+                if confirmed:
+                    raise UserError(
+                        _("Vistoria confirmada não pode ser modificada.")
+                    )
         return super(FleetVehicleInspectionLine, self).create(vals_list)
 
     def write(self, vals):
-        if any(line.inspection_id.state == "confirmed" for line in self):
-            raise UserError(
-                _("Vistoria confirmada não pode ser modificada.")
-            )
+        if self._is_confirmed_modification_blocked():
+            if any(line.inspection_id.state == "confirmed" for line in self):
+                raise UserError(
+                    _("Vistoria confirmada não pode ser modificada.")
+                )
         return super(FleetVehicleInspectionLine, self).write(vals)
 
     def unlink(self):
-        if any(line.inspection_id.state == "confirmed" for line in self):
-            raise UserError(
-                _("Vistoria confirmada não pode ser modificada.")
-            )
+        if self._is_confirmed_modification_blocked():
+            if any(line.inspection_id.state == "confirmed" for line in self):
+                raise UserError(
+                    _("Vistoria confirmada não pode ser modificada.")
+                )
         return super(FleetVehicleInspectionLine, self).unlink()
