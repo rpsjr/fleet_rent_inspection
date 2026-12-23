@@ -229,6 +229,27 @@ class FleetVehicleInspection(models.Model):
             return raw
         return None
 
+    def _is_chave_indicacao_required_error(self, exc):
+        """Indica se a falha da exclusão por placa sugere exigência de chaveIndicacao
+        (HTTP 400/422 ou menção à chave/campo obrigatório), evitando consultas desnecessárias ao histórico.
+        """
+        status_code = getattr(exc, "status_code", None)
+        if status_code in (400, 422):
+            return True
+        err_lower = str(exc or "").lower()
+        return any(
+            token in err_lower
+            for token in (
+                "chaveindicacao",
+                "chave de indica",
+                "chave da indica",
+                "chave",
+                "obrigat",
+                "(400)",
+                "(422)",
+            )
+        )
+
     def _exclude_existing_driver_in_senatran(
         self, client, placa, cnpj_possuidor
     ):
@@ -237,6 +258,7 @@ class FleetVehicleInspection(models.Model):
         """
         self.ensure_one()
         local_keys = []
+        last_error = None
 
         # 1. Busca primeiro chaves já gravadas localmente no Odoo (Custo Zero na API SERPRO)
         if self.vehicle_id:
@@ -284,8 +306,14 @@ class FleetVehicleInspection(models.Model):
                     key,
                     placa,
                 )
-                return {"excluded": True, "key": key, "source": "local"}
+                return {
+                    "excluded": True,
+                    "key": key,
+                    "source": "local",
+                    "error": None,
+                }
             except Exception as ex_local_err:
+                last_error = str(ex_local_err)
                 _logger.debug(
                     "Tentativa de exclusão com chave local %s da placa %s falhou: %s",
                     key,
@@ -300,19 +328,42 @@ class FleetVehicleInspection(models.Model):
                 "Condutor anterior excluído no SENATRAN apenas pela placa %s.",
                 placa,
             )
-            return {"excluded": True, "key": None, "source": "placa"}
+            return {
+                "excluded": True,
+                "key": None,
+                "source": "placa",
+                "error": None,
+            }
         except Exception as ex_plate_err:
+            last_error = str(ex_plate_err)
+            if not self._is_chave_indicacao_required_error(ex_plate_err):
+                _logger.warning(
+                    "Exclusão direta por placa %s falhou sem indicar exigência de chaveIndicacao "
+                    "(não consultando histórico para evitar bilhetagem extra): %s",
+                    placa,
+                    ex_plate_err,
+                )
+                return {
+                    "excluded": False,
+                    "key": None,
+                    "source": "placa",
+                    "error": last_error,
+                }
             _logger.debug(
                 "Exclusão direta por placa %s exigiu chaveIndicacao: %s",
                 placa,
                 ex_plate_err,
             )
 
-        # 3. Somente se necessário, consulta histórico no SENATRAN (1 janela por vez, parando ao excluir)
+        # 3. Somente se a exclusão por placa exigir chaveIndicacao (400/422),
+        # consulta histórico no SENATRAN (1 janela de 60 dias por vez, até ~360 dias, parando ao excluir)
         today = date.today()
         windows = [
-            (today - timedelta(days=59), today),
-            (today - timedelta(days=119), today - timedelta(days=60)),
+            (
+                today - timedelta(days=(i * 60) + 59),
+                today - timedelta(days=i * 60),
+            )
+            for i in range(6)
         ]
         for d_start, d_end in windows:
             try:
@@ -359,10 +410,12 @@ class FleetVehicleInspection(models.Model):
                                 "excluded": True,
                                 "key": key_str,
                                 "source": "historico",
+                                "error": None,
                             }
-                        except Exception:
-                            pass
+                        except Exception as ex_hist_del_err:
+                            last_error = str(ex_hist_del_err)
             except Exception as hist_err:
+                last_error = str(hist_err)
                 _logger.debug(
                     "Aviso ao consultar histórico da placa %s (%s..%s): %s",
                     placa,
@@ -371,7 +424,12 @@ class FleetVehicleInspection(models.Model):
                     hist_err,
                 )
 
-        return {"excluded": False, "key": None, "source": None}
+        return {
+            "excluded": False,
+            "key": None,
+            "source": "historico",
+            "error": last_error,
+        }
 
     def _register_driver_in_senatran(self, driver_partner):
         """Realiza a indicação do locatário como Principal Condutor do veículo no SENATRAN (e-Frotas).
@@ -431,39 +489,66 @@ class FleetVehicleInspection(models.Model):
                 "cpfPrincipalCondutor": cpf_condutor,
                 "identificacaoPossuidor": cnpj_possuidor,
             }
-            try:
-                res = client.inserir_indicacao_principal_condutor(payload)
-            except Exception as first_exc:
-                err_txt = str(first_exc).lower()
-                if (
-                    "webhook" in err_txt
-                    or "entrega de eventos" in err_txt
-                    or "autorizador" in err_txt
-                    or "evento obrigatório" in err_txt
-                    or "evento obrigatorio" in err_txt
-                ):
-                    _logger.info(
-                        "Cadastrando automaticamente webhook e eventos no Autorizador e-Frotas antes de reenviar indicação de condutor..."
-                    )
-                    config.sudo().ensure_webhook_and_events_registered()
+            webhook_retried = False
+            exclusion_retried = False
+            while True:
+                try:
                     res = client.inserir_indicacao_principal_condutor(payload)
-                elif (
-                    "indicação ativa" in err_txt
-                    or "indicacao ativa" in err_txt
-                    or "já existe indicação" in err_txt
-                    or "ja existe indicacao" in err_txt
-                ):
-                    _logger.info(
-                        "SENATRAN informou condutor ativo preexistente na placa %s; excluindo condutor anterior antes de reenviar...",
-                        placa,
-                    )
-                    self._exclude_existing_driver_in_senatran(
-                        client=client,
-                        placa=placa,
-                        cnpj_possuidor=cnpj_possuidor,
-                    )
-                    res = client.inserir_indicacao_principal_condutor(payload)
-                else:
+                    break
+                except Exception as exc_attempt:
+                    resp_data = getattr(exc_attempt, "response_data", None)
+                    resp_msg = ""
+                    if isinstance(resp_data, dict):
+                        resp_msg = " ".join(
+                            str(v)
+                            for v in (
+                                resp_data.get("mensagem"),
+                                resp_data.get("mensagemTecnica"),
+                                resp_data.get("detail"),
+                            )
+                            if v
+                        )
+                    err_txt = f"{exc_attempt} {resp_msg}".lower()
+                    if not webhook_retried and (
+                        "webhook" in err_txt
+                        or "entrega de eventos" in err_txt
+                        or "autorizador" in err_txt
+                        or "evento obrigatório" in err_txt
+                        or "evento obrigatorio" in err_txt
+                    ):
+                        webhook_retried = True
+                        _logger.info(
+                            "Cadastrando automaticamente webhook e eventos no Autorizador e-Frotas antes de reenviar indicação de condutor..."
+                        )
+                        config.sudo().ensure_webhook_and_events_registered()
+                        continue
+                    if not exclusion_retried and (
+                        "indicação ativa" in err_txt
+                        or "indicacao ativa" in err_txt
+                        or "já existe indicação" in err_txt
+                        or "ja existe indicacao" in err_txt
+                    ):
+                        exclusion_retried = True
+                        _logger.info(
+                            "SENATRAN informou condutor ativo preexistente na placa %s; excluindo condutor anterior antes de reenviar...",
+                            placa,
+                        )
+                        excl_res = self._exclude_existing_driver_in_senatran(
+                            client=client,
+                            placa=placa,
+                            cnpj_possuidor=cnpj_possuidor,
+                        )
+                        if excl_res.get("excluded"):
+                            continue
+                        excl_detail = excl_res.get("error") or _(
+                            "Nenhuma indicação ativa encontrada para exclusão via API."
+                        )
+                        raise RuntimeError(
+                            _(
+                                "%s | Falha ao excluir indicação ativa anterior no SENATRAN: %s"
+                            )
+                            % (str(exc_attempt), excl_detail)
+                        )
                     raise
             msg = (
                 res.get("mensagem")
@@ -731,7 +816,9 @@ class FleetVehicleInspection(models.Model):
                 )
 
             if rent.state == "inspected":
-                rent.action_indicate_driver_senatran()
+                rent.with_context(
+                    skip_senatran_indication=True
+                ).action_indicate_driver_senatran()
             if senatran_res.get("protocol"):
                 rent.write({"driver_reg_protocol": senatran_res["protocol"]})
 

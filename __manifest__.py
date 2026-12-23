@@ -2,7 +2,7 @@
 
 {
     "name": "Fleet Rent Inspection & SENATRAN Driver Integration",
-    "version": "13.0.1.0.0",
+    "version": "13.0.1.0.1",
     "category": "Fleet",
     "summary": (
         "Relaciona fleet.vehicle.inspection com fleet.rent, gera vistoria de "

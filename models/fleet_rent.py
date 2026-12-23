@@ -219,6 +219,8 @@ class FleetRent(models.Model):
     def action_indicate_driver_senatran(self):
         """Estende a transição para também definir o locatário como condutor no ERP e acionar o SENATRAN."""
         res = super(FleetRent, self).action_indicate_driver_senatran()
+        if self.env.context.get("skip_senatran_indication"):
+            return res
         for rent in self:
             if rent.vehicle_id and rent.tenant_id:
                 insp = rent.inspection_id or (
